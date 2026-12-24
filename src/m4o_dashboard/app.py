@@ -329,14 +329,12 @@ class Dashboard(App[None]):
                 "proxies": Proxies,
                 "rules": Rules,
                 "connections": Connections,
+                "logs": Logs,
                 "config": KernelConfig,
             }.get(active)
             if view:
                 screen.query_one(view).render_state()
             self._dirty.discard(active)
-        if active == "logs":
-            # Also check while manually paused/scrolled back, so End can resume.
-            screen.query_one(Logs).render_state()
 
     @on(TabbedContent.TabActivated, "#pages")
     def page_activated(self, event: TabbedContent.TabActivated) -> None:

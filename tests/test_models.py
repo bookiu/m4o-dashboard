@@ -1,3 +1,5 @@
+from collections import Counter
+
 import pytest
 
 from m4o_dashboard.models import DashboardState, LogEntry, clean, number, size
@@ -94,3 +96,40 @@ def test_group_detection_and_delays():
     state.delays["a"] = None
     assert state.delay_label("a") == "timeout"
     assert state.delay_label("unknown") == "—"
+
+
+def test_log_counts_track_appends_evictions_and_clear():
+    state = DashboardState(max_logs=4)
+    assert state.log_counts == Counter()
+
+    # Before reaching max_logs
+    state.add_log({"type": "info", "payload": "m1"})
+    state.add_log({"type": "warning", "payload": "m2"})
+    state.add_log({"type": "error", "payload": "m3"})
+    assert state.log_counts == Counter(entry.level for entry in state.logs)
+    assert state.log_counts == Counter({"info": 1, "warning": 1, "error": 1})
+
+    # Fill to max_logs and evict past max_logs across multiple levels
+    for level, idx in (
+        ("debug", 4),
+        ("error", 5),
+        ("error", 6),
+        ("info", 7),
+        ("warning", 8),
+        ("warning", 9),
+    ):
+        state.add_log({"type": level, "payload": f"m{idx}"})
+        assert state.log_counts == Counter(entry.level for entry in state.logs)
+        assert all(count > 0 for count in state.log_counts.values())
+
+    # Clear resets logs and log_counts while keeping logs_seen monotonic
+    seen_before_clear = state.logs_seen
+    state.clear_logs()
+    assert len(state.logs) == 0
+    assert state.log_counts == Counter()
+    assert state.logs_seen == seen_before_clear
+
+    # Subsequent appends after clear continue tracking accurately
+    state.add_log({"type": "warn", "payload": "after clear"})
+    assert state.log_counts == Counter(entry.level for entry in state.logs)
+    assert state.log_counts == Counter({"warning": 1})
