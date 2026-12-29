@@ -1,17 +1,33 @@
 """Bounded log table with stable selection, scroll pause and raw detail."""
 
-from collections import Counter
+from itertools import islice
 
 from textual import events, on
+from textual._two_way_dict import TwoWayDict
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.widgets import Button, Checkbox, DataTable, Input, Label, Select, Static
+from textual.widgets._data_table import CellKey, RowDoesNotExist, RowKey
 
 from .components import fields, literal, stat_card
-from .models import DashboardState
+from .models import DashboardState, LogEntry
 from .theme import CYAN, GREEN
-from .ui import Information, VimTable, add_columns, selected_key, sync_table
+from .ui import Information, TableText, VimTable, add_columns, selected_key
+
+LEVEL_STYLES = {"warning": "yellow", "error": "red", "info": GREEN}
+
+
+def _row_cells(key: str, entry: LogEntry) -> tuple[TableText, TableText, TableText]:
+    level_label = literal(
+        "WARN" if entry.level == "warning" else entry.level.upper(),
+        LEVEL_STYLES.get(entry.level, "dim"),
+    )
+    return (
+        TableText(entry.time, key),
+        TableText(level_label.plain, key, str(level_label.style)),
+        TableText(entry.message.replace("\n", " ↵ "), key),
+    )
 
 
 class LogTable(VimTable):
@@ -33,6 +49,35 @@ class LogTable(VimTable):
         panel = self.app.query_one(Logs)
         panel.set_paused(False)
 
+    def remove_row(self, row_key: RowKey | str) -> None:
+        if not hasattr(self._row_locations, "_forward"):
+            super().remove_row(row_key)
+            return
+        if row_key not in self._row_locations:
+            raise RowDoesNotExist(f"Row key {row_key!r} is not valid.")
+        self._require_update_dimensions = True
+        self.check_idle()
+        index_to_delete = self._row_locations.get(row_key)
+        assert index_to_delete is not None
+        forward = self._row_locations._forward
+        if index_to_delete == 0:
+            shifted = {key: idx - 1 for key, idx in forward.items() if idx}
+        else:
+            shifted = {
+                key: idx - 1 if idx > index_to_delete else idx
+                for key, idx in forward.items()
+                if idx != index_to_delete
+            }
+        self._row_locations = TwoWayDict(shifted)
+        for column_key in self._data.get(row_key, ()):
+            self._updated_cells.discard(CellKey(row_key, column_key))
+        del self.rows[row_key]
+        del self._data[row_key]
+        self.cursor_coordinate = self.cursor_coordinate
+        self.hover_coordinate = self.hover_coordinate
+        self._update_count += 1
+        self.refresh(layout=True)
+
 
 class Logs(VerticalScroll):
     BINDINGS = [
@@ -49,6 +94,9 @@ class Logs(VerticalScroll):
         self.skipped = 0
         self.displayed = {}
         self._rendered_filter = None
+        self._rendered_stats: tuple[int, int, int, int] | None = None
+        self._rendered_count_text: str | None = None
+        self._rendered_paused_state: tuple[bool, int] | None = None
         super().__init__(**kwargs)
 
     def compose(self) -> ComposeResult:
@@ -98,80 +146,127 @@ class Logs(VerticalScroll):
     def on_mount(self) -> None:
         add_columns(self.query_one(DataTable), [("接收时间", 10), ("级别", 8), ("日志内容", None)])
 
+    def _update_stats(self) -> None:
+        counts = self.state.log_counts
+        stats = (
+            len(self.state.logs),
+            counts["info"],
+            counts["warning"],
+            counts["error"],
+        )
+        if stats == self._rendered_stats:
+            return
+        previous = self._rendered_stats
+        for index, (identifier, value, color) in enumerate(
+            (
+                ("total", stats[0], CYAN),
+                ("info", stats[1], GREEN),
+                ("warn", stats[2], "yellow"),
+                ("error", stats[3], "red"),
+            )
+        ):
+            if previous is None or previous[index] != value:
+                self.query_one(f"#logs-{identifier}", Static).update(literal(f"{value:,}", color))
+        self._rendered_stats = stats
+
     def render_state(self) -> None:
         if not self.is_mounted:
             return
-        counts = Counter(entry.level for entry in self.state.logs)
-        for identifier, value, color in (
-            ("total", len(self.state.logs), CYAN),
-            ("info", counts["info"], GREEN),
-            ("warn", counts["warning"], "yellow"),
-            ("error", counts["error"], "red"),
-        ):
-            self.query_one(f"#logs-{identifier}", Static).update(literal(f"{value:,}", color))
         query = self.query_one(Input).value
         level = str(self.query_one(Select).value)
         filters = (query, level)
-        if self.paused and not self.rebuild:
-            self.update_status()
-            return
         if (
             self.last_seen == self.state.logs_seen
             and not self.rebuild
             and filters == self._rendered_filter
         ):
+            self._update_stats()
             self.update_status()
             return
-        entries = list(self.state.logs)
-        start = self.state.logs_seen - len(entries)
-        delta = self.state.logs_seen - self.last_seen
-        self.skipped += max(0, delta - len(entries))
-        self.displayed = {
-            str(start + index): entry
-            for index, entry in enumerate(entries)
-            if entry.matches(query, level)
-        }
+        self._update_stats()
+        if self.paused and not self.rebuild:
+            self.update_status()
+            return
         table = self.query_one(DataTable)
-        sync_table(
-            table,
-            (
-                (
-                    key,
-                    (
-                        entry.time,
-                        literal(
-                            "WARN" if entry.level == "warning" else entry.level.upper(),
-                            {"warning": "yellow", "error": "red", "info": GREEN}.get(
-                                entry.level, "dim"
-                            ),
-                        ),
-                        entry.message.replace("\n", " ↵ "),
-                    ),
-                )
-                for key, entry in self.displayed.items()
-            ),
+        buf_len = len(self.state.logs)
+        start = self.state.logs_seen - buf_len
+        delta = self.state.logs_seen - self.last_seen
+        can_append = (
+            not self.rebuild
+            and filters == self._rendered_filter
+            and 0 < delta <= buf_len
+            and (not self.displayed or int(next(reversed(self.displayed))) < self.last_seen)
         )
-        if not self.paused and table.row_count:
-            table.move_cursor(row=table.row_count - 1, animate=False)
-            table.scroll_end(animate=False, x_axis=False)
+        if can_append:
+            if delta == 1:
+                new_entries: tuple[LogEntry, ...] | list[LogEntry] = (self.state.logs[-1],)
+            else:
+                new_entries = list(islice(reversed(self.state.logs), delta))
+                new_entries.reverse()
+            expired: list[str] = []
+            for key in self.displayed:
+                if int(key) < start:
+                    expired.append(key)
+                else:
+                    break
+            appended = False
+            base = self.state.logs_seen - delta
+            for offset, entry in enumerate(new_entries):
+                if entry.matches(query, level):
+                    key = str(base + offset)
+                    self.displayed[key] = entry
+                    table.add_row(*_row_cells(key, entry), key=key)
+                    appended = True
+            for key in expired:
+                del self.displayed[key]
+                if key in table.rows:
+                    table.remove_row(key)
+            if appended or expired:
+                if not self.paused and table.row_count:
+                    if table.cursor_row != table.row_count - 1:
+                        table.move_cursor(row=table.row_count - 1, animate=False)
+                    table.scroll_end(animate=False, x_axis=False)
+                self.render_detail()
+        else:
+            entries = list(self.state.logs)
+            self.skipped += max(0, delta - len(entries))
+            chosen = selected_key(table) if self.paused else None
+            self.displayed = {}
+            table.clear()
+            for index, entry in enumerate(entries):
+                if entry.matches(query, level):
+                    key = str(start + index)
+                    self.displayed[key] = entry
+                    table.add_row(*_row_cells(key, entry), key=key)
+            if not self.paused and table.row_count:
+                table.move_cursor(row=table.row_count - 1, animate=False)
+                table.scroll_end(animate=False, x_axis=False)
+            elif chosen and chosen in self.displayed:
+                table.move_cursor(row=table.get_row_index(chosen), animate=False, scroll=False)
+            self.render_detail()
         self.last_seen = self.state.logs_seen
         self.rebuild = False
         self._rendered_filter = filters
-        self.render_detail()
         self.update_status()
 
     def update_status(self) -> None:
         pending = max(0, self.state.logs_seen - self.last_seen)
-        self.query_one("#log-count", Static).update(
+        count_text = (
             f"显示 {len(self.displayed):,} / 缓冲 {len(self.state.logs):,}"
             f" · 保留最近 {self.state.max_logs:,} 条"
         )
-        self.query_one("#log-paused-status", Static).update(
-            literal(
-                f"滚动已暂停 · 新增 {pending:,} 条" if self.paused else "自动滚动中",
-                "yellow" if self.paused else GREEN,
+        if count_text != self._rendered_count_text:
+            self.query_one("#log-count", Static).update(count_text)
+            self._rendered_count_text = count_text
+        paused_state = (self.paused, pending if self.paused else 0)
+        if paused_state != self._rendered_paused_state:
+            self.query_one("#log-paused-status", Static).update(
+                literal(
+                    f"滚动已暂停 · 新增 {pending:,} 条" if self.paused else "自动滚动中",
+                    "yellow" if self.paused else GREEN,
+                )
             )
-        )
+            self._rendered_paused_state = paused_state
 
     @on(DataTable.RowHighlighted, "#log-output")
     def render_detail(self) -> None:
@@ -207,9 +302,13 @@ class Logs(VerticalScroll):
         self.paused = value
         self.query_one("#log-autoscroll", Checkbox).value = not value
         self.query_one("#pause-logs", Button).label = "继续 (Space)" if value else "暂停 (Space)"
-        if not value:
-            self.rebuild = True
         self.render_state()
+        if not value:
+            table = self.query_one(DataTable)
+            if table.row_count and table.cursor_row != table.row_count - 1:
+                table.move_cursor(row=table.row_count - 1, animate=False)
+                table.scroll_end(animate=False, x_axis=False)
+                self.render_detail()
 
     @on(Checkbox.Changed, "#log-autoscroll")
     def autoscroll_changed(self, event: Checkbox.Changed) -> None:
@@ -222,7 +321,7 @@ class Logs(VerticalScroll):
 
     @on(Button.Pressed, "#clear-logs")
     def action_clear(self) -> None:
-        self.state.logs.clear()
+        self.state.clear_logs()
         self.displayed.clear()
         self.last_seen = self.state.logs_seen
         self.skipped = 0

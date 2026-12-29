@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import re
 import time
-from collections import deque
+from collections import Counter, deque
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
@@ -183,6 +183,7 @@ class DashboardState:
     config_name: str = "运行配置"
     connection_traffic: dict[str, deque[TrafficSample]] = field(default_factory=dict)
     logs: deque[LogEntry] = field(init=False)
+    log_counts: Counter[str] = field(default_factory=Counter)
     logs_seen: int = 0
     last_connection_time: float | None = None
     delays: dict[str, int | None] = field(default_factory=dict)
@@ -250,8 +251,24 @@ class DashboardState:
             self.memory = number(value["memory"])
 
     def add_log(self, value: dict, secret: str = "") -> None:
-        self.logs.append(LogEntry.parse(value, secret))
+        entry = LogEntry.parse(value, secret)
+        if self.logs.maxlen == 0:
+            self.logs_seen += 1
+            return
+        if self.logs.maxlen is not None and len(self.logs) == self.logs.maxlen:
+            evicted = self.logs[0]
+            remaining = self.log_counts[evicted.level] - 1
+            if remaining > 0:
+                self.log_counts[evicted.level] = remaining
+            else:
+                self.log_counts.pop(evicted.level, None)
+        self.logs.append(entry)
+        self.log_counts[entry.level] += 1
         self.logs_seen += 1
+
+    def clear_logs(self) -> None:
+        self.logs.clear()
+        self.log_counts.clear()
 
     def delay_label(self, node: str) -> str:
         if node in self.delays:

@@ -11,6 +11,7 @@ from textual import on
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.coordinate import Coordinate
 from textual.message import Message
 from textual.screen import ModalScreen
 from textual.widgets import Button, DataTable, Label, Static
@@ -55,9 +56,9 @@ class VimTable(DataTable):
 
 
 def selected_key(table: DataTable) -> str | None:
-    if table.row_count:
+    if table.row_count and table.columns:
         row = min(table.cursor_row, table.row_count - 1)
-        return str(table.ordered_rows[row].key.value)
+        return str(table.coordinate_to_cell_key(Coordinate(row, 0)).row_key.value)
     return None
 
 
